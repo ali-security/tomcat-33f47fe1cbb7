@@ -205,6 +205,10 @@ class Http2Parser {
             throws Http2Exception, IOException {
 
         headersEndStream = Flags.isEndOfStream(flags);
+        // A HEADERS frame starts a new header block. A stream reset triggered
+        // by excessive headers on a previous header block must not prevent the
+        // header limits being enforced for this one.
+        streamReset = false;
 
         if (hpackDecoder == null) {
             hpackDecoder = output.getHpackDecoder();

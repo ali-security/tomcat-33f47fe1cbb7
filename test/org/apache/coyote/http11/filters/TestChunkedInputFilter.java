@@ -205,6 +205,116 @@ public class TestChunkedInputFilter extends TomcatBaseTest {
     }
 
 
+    /*
+     * CVE-2023-45648. Trailer header names must only contain token characters
+     * and trailer header values must not contain control characters (other
+     * than HT) else a single request may be interpreted as multiple requests.
+     */
+    @Test
+    public void testTrailerHeaderNameNotToken() throws Exception {
+        doTestTrailerHeader("x@trailer1: Test" + SimpleHttpClient.CRLF, false, null);
+    }
+
+
+    @Test
+    public void testTrailerHeaderNameSpaceBeforeColon() throws Exception {
+        doTestTrailerHeader("x-trailer1 : Test" + SimpleHttpClient.CRLF, false, null);
+    }
+
+
+    @Test
+    public void testTrailerHeaderNameNoColon() throws Exception {
+        // The end of the line must not be treated as part of the header name
+        // (which would consume the next line as well)
+        doTestTrailerHeader("x-trailer1" + SimpleHttpClient.CRLF +
+                "x-trailer2: Test" + SimpleHttpClient.CRLF, false, null);
+    }
+
+
+    @Test
+    public void testTrailerHeaderValueControl() throws Exception {
+        doTestTrailerHeader("x-trailer1: Test\u0001Value1" + SimpleHttpClient.CRLF,
+                false, null);
+    }
+
+
+    @Test
+    public void testTrailerHeaderValueDel() throws Exception {
+        doTestTrailerHeader("x-trailer1: Test\u007fValue1" + SimpleHttpClient.CRLF,
+                false, null);
+    }
+
+
+    @Test
+    public void testTrailerHeaderValueTab() throws Exception {
+        // HT is permitted in a header value
+        doTestTrailerHeader("x-trailer1: Test\tValue1" + SimpleHttpClient.CRLF,
+                true, "nullnull7Test\tValue1null");
+    }
+
+
+    private void doTestTrailerHeader(String trailer, boolean expectPass,
+            String expectedBody) throws Exception {
+        // Setup Tomcat instance
+        Tomcat tomcat = getTomcatInstance();
+
+        // No file system docBase required
+        Context ctx = tomcat.addContext("", null);
+
+        // Configure allowed trailer headers
+        tomcat.getConnector().setProperty("allowedTrailerHeaders", "X-Trailer1,X-Trailer2");
+
+        EchoHeaderServlet servlet = new EchoHeaderServlet(expectPass);
+        Tomcat.addServlet(ctx, "servlet", servlet);
+        ctx.addServletMappingDecoded("/", "servlet");
+
+        tomcat.start();
+
+        String[] request = new String[]{
+            "POST /echo-params.jsp HTTP/1.1" + SimpleHttpClient.CRLF +
+            "Host: any" + SimpleHttpClient.CRLF +
+            "Transfer-encoding: chunked" + SimpleHttpClient.CRLF +
+            "Content-Type: application/x-www-form-urlencoded" +
+                    SimpleHttpClient.CRLF +
+            "Connection: close" + SimpleHttpClient.CRLF +
+            SimpleHttpClient.CRLF +
+            "3" + SimpleHttpClient.CRLF +
+            "a=0" + SimpleHttpClient.CRLF +
+            "4" + SimpleHttpClient.CRLF +
+            "&b=1" + SimpleHttpClient.CRLF +
+            "0" + SimpleHttpClient.CRLF +
+            trailer +
+            SimpleHttpClient.CRLF };
+
+        TrailerClient client =
+                new TrailerClient(tomcat.getConnector().getLocalPort());
+        client.setRequest(request);
+
+        client.connect();
+        Exception processException = null;
+        try {
+            client.processRequest();
+        } catch (Exception e) {
+            // Socket was probably closed before client had a chance to read
+            // response
+            processException = e;
+        }
+
+        if (expectPass) {
+            assertNull(processException);
+            assertTrue(client.getResponseLine(), client.isResponse200());
+            assertEquals(expectedBody, client.getResponseBody());
+            assertFalse(servlet.getExceptionDuringRead());
+        } else {
+            // Expected to fail because of the invalid trailer header
+            assertTrue(servlet.getExceptionDuringRead());
+            if (processException == null) {
+                assertTrue(client.getResponseLine(), client.isResponse500());
+            }
+        }
+    }
+
+
     @Test
     public void testExtensionSizeLimitOneBelow() throws Exception {
         doTestExtensionSizeLimit(EXT_SIZE_LIMIT - 1, true);
@@ -425,6 +535,124 @@ public class TestChunkedInputFilter extends TomcatBaseTest {
             }
             assertEquals(0, servlet.getCountRead());
             assertTrue(servlet.getExceptionDuringRead());
+        }
+    }
+
+    @Test
+    public void testTrailerHeaderNameNotTokenThrowException() throws Exception {
+        doTestTrailerHeaderNameNotToken(false);
+    }
+
+    @Test
+    public void testTrailerHeaderNameNotTokenSwallowException() throws Exception {
+        doTestTrailerHeaderNameNotToken(true);
+    }
+
+    private void doTestTrailerHeaderNameNotToken(boolean swallowException) throws Exception {
+
+        // Setup Tomcat instance
+        Tomcat tomcat = getTomcatInstance();
+
+        // No file system docBase required
+        Context ctx = tomcat.addContext("", null);
+
+        Tomcat.addServlet(ctx, "servlet", new SwallowBodyServlet(swallowException));
+        ctx.addServletMappingDecoded("/", "servlet");
+
+        tomcat.start();
+
+        String[] request = new String[]{
+            "POST / HTTP/1.1" + SimpleHttpClient.CRLF +
+            "Host: localhost" + SimpleHttpClient.CRLF +
+            "Transfer-encoding: chunked" + SimpleHttpClient.CRLF +
+            "Content-Type: application/x-www-form-urlencoded" + SimpleHttpClient.CRLF +
+            "Connection: close" + SimpleHttpClient.CRLF +
+            SimpleHttpClient.CRLF +
+            "3" + SimpleHttpClient.CRLF +
+            "a=0" + SimpleHttpClient.CRLF +
+            "4" + SimpleHttpClient.CRLF +
+            "&b=1" + SimpleHttpClient.CRLF +
+            "0" + SimpleHttpClient.CRLF +
+            "x@trailer: Test" + SimpleHttpClient.CRLF +
+            SimpleHttpClient.CRLF };
+
+        TrailerClient client = new TrailerClient(tomcat.getConnector().getLocalPort());
+        client.setRequest(request);
+
+        client.connect();
+        client.processRequest();
+        // Expected to fail because of invalid trailer header name
+        assertTrue(client.getResponseLine(), client.isResponse500());
+    }
+
+    @Test
+    public void testTrailerHeaderNameNotTokenSwallowExceptionClosesConnection() throws Exception {
+
+        // Setup Tomcat instance
+        Tomcat tomcat = getTomcatInstance();
+
+        // No file system docBase required
+        Context ctx = tomcat.addContext("", null);
+
+        Tomcat.addServlet(ctx, "servlet", new SwallowBodyServlet(true));
+        ctx.addServletMappingDecoded("/", "servlet");
+
+        tomcat.start();
+
+        // No "Connection: close" so the connection would be kept alive (and
+        // further data on it processed) if the swallowed read error was ignored
+        String[] request = new String[]{
+            "POST / HTTP/1.1" + SimpleHttpClient.CRLF +
+            "Host: localhost" + SimpleHttpClient.CRLF +
+            "Transfer-encoding: chunked" + SimpleHttpClient.CRLF +
+            "Content-Type: application/x-www-form-urlencoded" + SimpleHttpClient.CRLF +
+            SimpleHttpClient.CRLF +
+            "3" + SimpleHttpClient.CRLF +
+            "a=0" + SimpleHttpClient.CRLF +
+            "4" + SimpleHttpClient.CRLF +
+            "&b=1" + SimpleHttpClient.CRLF +
+            "0" + SimpleHttpClient.CRLF +
+            "x@trailer: Test" + SimpleHttpClient.CRLF +
+            SimpleHttpClient.CRLF };
+
+        TrailerClient client = new TrailerClient(tomcat.getConnector().getLocalPort());
+        client.setRequest(request);
+
+        client.connect();
+        client.processRequest();
+        // The application swallowed the read error but the container must
+        // still report the error and close the connection
+        assertTrue(client.getResponseLine(), client.isResponse500());
+        assertTrue(client.getResponseHeaders().toString(),
+                client.getResponseHeaders().contains("Connection: close"));
+    }
+
+    private static class SwallowBodyServlet extends HttpServlet {
+        private static final long serialVersionUID = 1L;
+
+        private final boolean swallowException;
+
+        SwallowBodyServlet(boolean swallowException) {
+            this.swallowException = swallowException;
+        }
+
+        @Override
+        protected void doPost(HttpServletRequest req, HttpServletResponse resp)
+                throws ServletException, IOException {
+            resp.setContentType("text/plain");
+            PrintWriter pw = resp.getWriter();
+
+            // Read the body
+            InputStream is = req.getInputStream();
+            try {
+                while (is.read() > -1) {
+                }
+                pw.write("OK");
+            } catch (IOException ioe) {
+                if (!swallowException) {
+                    throw ioe;
+                }
+            }
         }
     }
 

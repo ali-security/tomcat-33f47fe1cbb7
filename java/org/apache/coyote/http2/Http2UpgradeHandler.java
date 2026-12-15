@@ -33,6 +33,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
 import javax.servlet.http.WebConnection;
@@ -130,7 +131,7 @@ public class Http2UpgradeHandler extends AbstractStream implements InternalHttpU
     private long writeTimeout = Http2Protocol.DEFAULT_WRITE_TIMEOUT;
 
     private final Map<Integer,Stream> streams = new HashMap<>();
-    private final AtomicInteger activeRemoteStreamCount = new AtomicInteger(0);
+    final AtomicInteger activeRemoteStreamCount = new AtomicInteger(0);
     // Start at -1 so the 'add 2' logic in closeIdleStreams() works
     private volatile int maxActiveRemoteStreamId = -1;
     private volatile int maxProcessedStreamId;
@@ -152,6 +153,10 @@ public class Http2UpgradeHandler extends AbstractStream implements InternalHttpU
     private int maxHeaderSize = Constants.DEFAULT_MAX_HEADER_SIZE;
     private int maxTrailerCount = Constants.DEFAULT_MAX_TRAILER_COUNT;
     private int maxTrailerSize = Constants.DEFAULT_MAX_TRAILER_SIZE;
+    private int overheadResetFactor = Http2Protocol.DEFAULT_OVERHEAD_RESET_FACTOR;
+
+    // Track 'overhead' frames vs 'request/response' frames
+    private final AtomicLong overheadCount = new AtomicLong(-10);
 
 
     public Http2UpgradeHandler(Adapter adapter, Request coyoteRequest) {
@@ -171,7 +176,7 @@ public class Http2UpgradeHandler extends AbstractStream implements InternalHttpU
             Stream stream = new Stream(key, this, coyoteRequest);
             streams.put(key, stream);
             maxActiveRemoteStreamId = 1;
-            activeRemoteStreamCount.set(1);
+            stream.incrementActiveRemoteStreamCount();
             maxProcessedStreamId = 1;
         }
     }
@@ -287,6 +292,11 @@ public class Http2UpgradeHandler extends AbstractStream implements InternalHttpU
     }
 
 
+    protected void decrementActiveRemoteStreamCount(Stream stream) {
+        stream.decrementAndGetActiveRemoteStreamCount();
+    }
+
+
     @Override
     public void setSocketWrapper(SocketWrapperBase<?> wrapper) {
         this.socketWrapper = wrapper;
@@ -337,6 +347,12 @@ public class Http2UpgradeHandler extends AbstractStream implements InternalHttpU
                             } else {
                                 stream.close(se);
                             }
+                        }
+
+                        if (overheadCount.get() > 0) {
+                            throw new ConnectionException(
+                                    sm.getString("upgradeHandler.tooMuchOverhead", connectionId),
+                                    Http2Error.ENHANCE_YOUR_CALM);
                         }
                     }
                     // No more frames to read so switch to the keep-alive
@@ -679,7 +695,7 @@ public class Http2UpgradeHandler extends AbstractStream implements InternalHttpU
             header[4] = FLAG_END_OF_STREAM;
             stream.sentEndOfStream();
             if (!stream.isActive()) {
-                activeRemoteStreamCount.decrementAndGet();
+                decrementActiveRemoteStreamCount(stream);
             }
         }
         if (writeable) {
@@ -956,7 +972,7 @@ public class Http2UpgradeHandler extends AbstractStream implements InternalHttpU
     }
 
 
-    private Stream getStream(int streamId, boolean unknownIsError) throws ConnectionException {
+    Stream getStream(int streamId, boolean unknownIsError) throws ConnectionException {
         Integer key = Integer.valueOf(streamId);
         Stream result = streams.get(key);
         if (result == null && unknownIsError) {
@@ -1186,6 +1202,16 @@ public class Http2UpgradeHandler extends AbstractStream implements InternalHttpU
     }
 
 
+    private void reduceOverheadCount() {
+        overheadCount.decrementAndGet();
+    }
+
+
+    private void increaseOverheadCount(int increment) {
+        overheadCount.addAndGet(increment);
+    }
+
+
     // ------------------------------------------- Configuration getters/setters
 
     public long getReadTimeout() {
@@ -1275,6 +1301,11 @@ public class Http2UpgradeHandler extends AbstractStream implements InternalHttpU
 
     public int getMaxTrailerSize() {
         return maxTrailerSize;
+    }
+
+
+    public void setOverheadResetFactor(int overheadResetFactor) {
+        this.overheadResetFactor = overheadResetFactor;
     }
 
 
@@ -1372,7 +1403,7 @@ public class Http2UpgradeHandler extends AbstractStream implements InternalHttpU
         if (stream != null) {
             stream.receivedEndOfStream();
             if (!stream.isActive()) {
-                activeRemoteStreamCount.decrementAndGet();
+                decrementActiveRemoteStreamCount(stream);
             }
         }
     }
@@ -1402,8 +1433,14 @@ public class Http2UpgradeHandler extends AbstractStream implements InternalHttpU
             stream.checkState(FrameType.HEADERS);
             stream.receivedStartOfHeaders(headersEndStream);
             closeIdleStreams(streamId);
-            if (localSettings.getMaxConcurrentStreams() < activeRemoteStreamCount.incrementAndGet()) {
-                activeRemoteStreamCount.decrementAndGet();
+            // Count the stream as active. This is a NO-OP if the stream has
+            // already been added to the count of active streams (e.g. trailer
+            // headers). Note that the stream may have been created by an
+            // earlier PRIORITY frame in which case this is the first time it
+            // is counted as active.
+            stream.incrementActiveRemoteStreamCount();
+            if (localSettings.getMaxConcurrentStreams() < activeRemoteStreamCount.get()) {
+                decrementActiveRemoteStreamCount(stream);
                 throw new StreamException(sm.getString("upgradeHandler.tooManyRemoteStreams",
                         Long.toString(localSettings.getMaxConcurrentStreams())),
                         Http2Error.REFUSED_STREAM, streamId);
@@ -1457,6 +1494,9 @@ public class Http2UpgradeHandler extends AbstractStream implements InternalHttpU
         Stream stream = getStream(streamId, connectionState.get().isNewStreamAllowed());
         if (stream != null && stream.isActive()) {
             if (stream.receivedEndOfHeaders()) {
+                // Valid new stream reduces the overhead count
+                reduceOverheadCount();
+
                 processStreamOnContainerThread(stream);
             }
         }
@@ -1472,9 +1512,14 @@ public class Http2UpgradeHandler extends AbstractStream implements InternalHttpU
 
     @Override
     public void reset(int streamId, long errorCode) throws Http2Exception  {
+        increaseOverheadCount(overheadResetFactor);
         Stream stream = getStream(streamId, true);
         stream.checkState(FrameType.RST);
+        boolean active = stream.isActive();
         stream.receiveReset(errorCode);
+        if (active) {
+            decrementActiveRemoteStreamCount(stream);
+        }
     }
 
 

@@ -26,6 +26,7 @@ import javax.servlet.http.HttpServlet;
 import javax.servlet.http.HttpServletRequest;
 import javax.servlet.http.HttpServletResponse;
 
+import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
@@ -34,7 +35,9 @@ import static org.junit.Assert.fail;
 import org.junit.Test;
 
 import org.apache.catalina.Context;
+import org.apache.catalina.Session;
 import org.apache.catalina.Valve;
+import org.apache.catalina.session.StandardSession;
 import org.apache.catalina.startup.SimpleHttpClient;
 import org.apache.catalina.startup.TesterMapRealm;
 import org.apache.catalina.startup.TesterServlet;
@@ -392,6 +395,113 @@ public class TestFormAuthenticator extends TomcatBaseTest {
         assertTrue(victim.getResponseLine(), victim.isResponse200());
         assertTrue(victim.getResponseBody(), victim.getResponseBody().contains(
                 FixationProtectedServlet.PROTECTED + "tomcat"));
+    }
+
+
+    /*
+     * CVE-2023-41080. After a successful FORM login the user is redirected to
+     * the URI of the request that triggered the authentication. A request URI
+     * that starts with multiple slashes must not result in a protocol relative
+     * redirect (i.e. an open redirect to a different host).
+     */
+    @Test
+    public void testNoProtocolRelativeRedirectAfterLogin() throws Exception {
+        Tomcat tomcat = getTomcatInstance();
+
+        Context ctx = tomcat.addContext("", System.getProperty("java.io.tmpdir"));
+        Tomcat.addServlet(ctx, "Protected", new FixationProtectedServlet());
+        ctx.addServletMappingDecoded("/evil.example/protected", "Protected");
+        Tomcat.addServlet(ctx, "Login", new FixationLoginServlet());
+        ctx.addServletMappingDecoded("/login", "Login");
+
+        SecurityConstraint constraint = new SecurityConstraint();
+        SecurityCollection collection = new SecurityCollection();
+        collection.setName("Protected");
+        collection.addPatternDecoded("/evil.example/protected");
+        constraint.addCollection(collection);
+        constraint.addAuthRole("tomcat");
+        ctx.addConstraint(constraint);
+
+        LoginConfig lc = new LoginConfig();
+        lc.setAuthMethod("FORM");
+        lc.setLoginPage("/login");
+        lc.setErrorPage("/login");
+        ctx.setLoginConfig(lc);
+        ctx.getPipeline().addValve(new FormAuthenticator());
+
+        TesterMapRealm realm = new TesterMapRealm();
+        realm.addUser("tomcat", "tomcat");
+        realm.addUserRole("tomcat", "tomcat");
+        ctx.setRealm(realm);
+
+        tomcat.start();
+
+        // Request the protected resource with a URI that would be a protocol
+        // relative reference to the host evil.example
+        FixationClient client = new FixationClient(getPort());
+        client.doRequest("GET", "//evil.example/protected", null, null);
+        assertTrue(client.getResponseLine(), client.isResponse200());
+        assertTrue(client.getResponseBody(),
+                client.getResponseBody().contains(FixationLoginServlet.LOGIN_PAGE));
+        String sessionId = client.getSessionId();
+        assertNotNull(sessionId);
+
+        // Log in. The redirect must stay on this host.
+        client.setSessionId(null);
+        client.doRequest("POST", "/j_security_check", sessionId,
+                "j_username=tomcat&j_password=tomcat");
+        assertTrue(client.getResponseLine(), client.isResponse303());
+        String location = getLocationHeader(client);
+        assertNotNull(client.getResponseHeaders().toString(), location);
+        assertFalse(location, location.startsWith("//"));
+        assertEquals("/evil.example/protected", location);
+
+        // Following the redirect restores the original request
+        client.doRequest("GET", location, client.getSessionId(), null);
+        assertTrue(client.getResponseLine(), client.isResponse200());
+        assertTrue(client.getResponseBody(), client.getResponseBody().contains(
+                FixationProtectedServlet.PROTECTED + "tomcat"));
+    }
+
+
+    /*
+     * CVE-2023-41080. Browsers treat '\' as '/' so a saved request URI that
+     * starts with any mix of '/' and '\' must not produce a protocol relative
+     * redirect either.
+     */
+    @Test
+    public void testSavedRequestURLNoProtocolRelative() {
+        doTestSavedRequestURL("//evil.example/protected", null, "/evil.example/protected");
+        doTestSavedRequestURL("///evil.example/protected", "a=b",
+                "/evil.example/protected?a=b");
+        doTestSavedRequestURL("/\\evil.example/protected", null, "/evil.example/protected");
+        doTestSavedRequestURL("\\/evil.example/protected", null, "/evil.example/protected");
+        doTestSavedRequestURL("\\\\evil.example/protected", null, "/evil.example/protected");
+        doTestSavedRequestURL("//\\//\\evil.example/", null, "/evil.example/");
+        // Normal URIs are unchanged
+        doTestSavedRequestURL("/protected", "a=b", "/protected?a=b");
+        doTestSavedRequestURL("/ctx//protected", null, "/ctx//protected");
+    }
+
+
+    private void doTestSavedRequestURL(String requestURI, String queryString,
+            String expected) {
+        SavedRequest saved = new SavedRequest();
+        saved.setRequestURI(requestURI);
+        saved.setQueryString(queryString);
+        Session session = new StandardSession(null);
+        session.setNote(Constants.FORM_REQUEST_NOTE, saved);
+        assertEquals(expected, new FormAuthenticator().savedRequestURL(session));
+    }
+
+
+    private static String getLocationHeader(SimpleHttpClient client) {
+        for (String header : client.getResponseHeaders()) {
+            if (header.regionMatches(true, 0, "Location:", 0, 9)) {
+                return header.substring(9).trim();
+            }
+        }
+        return null;
     }
 
 
